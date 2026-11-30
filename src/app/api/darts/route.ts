@@ -4,22 +4,25 @@ import { RegExpMatcher, englishDataset, englishRecommendedTransformers } from "o
 import { dartsAllowed, isDartValue, MAX_DARTS } from "@/app/play/darts";
 
 // The dart leaderboard. Visitors do not sign in; the browser sends a random id
-// it keeps for itself, a name, and the darts it threw. Everything is checked
-// here, and only this route can write to the table.
+// it keeps for itself, a name, and the darts it threw. The table is closed to
+// the publishable key: this route goes through two database functions
+// (supabase/migrations), which check the round again themselves. The wording
+// of names and messages is only checked here.
 
 export const dynamic = "force-dynamic";
 
-const TABLE = "darts_scores";
-const TOP = 10;
+// The project, and its publishable key from the site's settings (DARTS_SUPABASE_KEY).
+// DARTS_SUPABASE_URL points it at another project.
+const PROJECT = process.env.DARTS_SUPABASE_URL || "https://iwdwthyazypkxxefctlx.supabase.co";
+const KEY = process.env.DARTS_SUPABASE_KEY?.trim() || "";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NAME = /^[A-Za-z0-9 _-]{2,12}$/;
 
 const matcher = new RegExpMatcher({ ...englishDataset.build(), ...englishRecommendedTransformers });
 
 function db() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL, key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) return null;
-  return createClient(url, key, { auth: { persistSession: false } });
+  if (!KEY) return null;
+  return createClient(PROJECT, KEY, { auth: { persistSession: false } });
 }
 
 /** A name fit to show to everyone, or null. */
@@ -45,38 +48,24 @@ function cleanMessage(raw: unknown): string | null | false {
 }
 
 async function top(client: NonNullable<ReturnType<typeof db>>) {
-  const { data, error } = await client
-    .from(TABLE)
-    .select("name, score, message")
-    .eq("hidden", false)
-    .order("score", { ascending: false })
-    .order("updated_at", { ascending: true })
-    .limit(TOP);
+  const { data, error } = await client.rpc("darts_top");
   if (error) throw error;
-  return data ?? [];
+  return (data ?? []) as { name: string; score: number; message: string | null }[];
 }
 
 export async function GET() {
-  // `why` says what is missing when the board is off. It names settings, never their values.
   const client = db();
-  if (!client) {
-    const why = !process.env.NEXT_PUBLIC_SUPABASE_URL ? "NEXT_PUBLIC_SUPABASE_URL is not set" : "SUPABASE_SERVICE_ROLE_KEY is not set";
-    return NextResponse.json({ enabled: false, scores: [], why });
-  }
+  if (!client) return NextResponse.json({ enabled: false, scores: [], why: "DARTS_SUPABASE_KEY is not set" });
   try {
     return NextResponse.json({ enabled: true, scores: await top(client) });
   } catch (e) {
+    // `why` says what is wrong when the board is off: usually that the migration has not been run
     const err = e as { code?: string; message?: string };
-    // which project, and what kind of key (its type and length only, never the key)
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "", key = process.env.SUPABASE_SERVICE_ROLE_KEY ?? "";
-    const kind = key.startsWith("sb_secret_") ? "secret" : key.startsWith("sb_publishable_") ? "publishable" : key.startsWith("eyJ") ? "legacy jwt" : "unrecognised";
-    const tidy = key === key.trim() && !/["'=\s]/.test(key);
     return NextResponse.json({
       enabled: false,
       scores: [],
       why: `database: ${err.code ?? ""} ${err.message ?? "error"}`.slice(0, 160),
-      project: url.replace(/^https?:\/\//, "").slice(0, 60),
-      key: `${kind}, ${key.length} characters${tidy ? "" : ", has stray spaces, quotes or an equals sign"}`,
+      project: PROJECT.replace(/^https?:\/\//, "").slice(0, 60),
     });
   }
 }
@@ -115,18 +104,14 @@ export async function POST(req: Request) {
   const score = hits.reduce((sum, p) => sum + p, 0);
 
   try {
-    const { data: mine } = await client.from(TABLE).select("score, updated_at").eq("visitor", visitor).maybeSingle();
-    // one write every few seconds per browser is plenty
-    if (mine && Date.now() - new Date(mine.updated_at).getTime() < 4000) {
-      return NextResponse.json({ error: "Slow down a little." }, { status: 429 });
+    // the database checks the round again, limits how often a browser can post, and keeps its best
+    const { data: best, error } = await client.rpc("darts_submit", { p_visitor: visitor, p_name: name, p_message: message, p_hits: hits });
+    if (error) {
+      if (/slow down/.test(error.message)) return NextResponse.json({ error: "Slow down a little." }, { status: 429 });
+      if (/bad (round|name|message)/.test(error.message)) return NextResponse.json({ error: "That round does not add up." }, { status: 422 });
+      throw error;
     }
-    // each browser keeps its best round; a lower one only updates the name
-    const row = !mine || score > mine.score ? { visitor, name, message, score, darts: hits.length } : { visitor, name, message };
-    const { error } = mine
-      ? await client.from(TABLE).update({ ...row, updated_at: new Date().toISOString() }).eq("visitor", visitor)
-      : await client.from(TABLE).insert(row);
-    if (error) throw error;
-    return NextResponse.json({ enabled: true, scores: await top(client), best: Math.max(score, mine?.score ?? 0) });
+    return NextResponse.json({ enabled: true, scores: await top(client), best: Math.max(score, Number(best) || 0) });
   } catch {
     return NextResponse.json({ error: "Could not save that. Try again." }, { status: 500 });
   }
